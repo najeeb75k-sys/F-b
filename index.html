@@ -1583,7 +1583,7 @@ if(FIREBASE_ENABLED){
     // Mobile networks/proxies often stall Firestore's default streaming connection for many seconds, so
     // the server's fresh data arrives very late (phone keeps showing old cache). Auto-detect falls back
     // to long-polling only when streaming fails — normal networks are unaffected.
-    try{fbDb.settings({experimentalForceLongPolling:true,merge:true}); // mobile networks/ISP streaming (WebChannel) ko atka dete hain — seedha long-polling use karo}catch(e){console.warn('Firestore settings skipped',e);}
+    try{fbDb.settings({experimentalForceLongPolling:true,merge:true});}catch(e){console.warn('Firestore settings skipped',e);} // mobile networks/ISP streaming ko atka dete hain — seedha long-polling
     fbDb.enablePersistence({synchronizeTabs:true}).catch(()=>{}); // offline cache, ok if it fails (e.g. private window)
   }catch(e){console.error('Firebase init failed',e);}
 }
@@ -1677,7 +1677,13 @@ function googleSignIn(){
     onSignedIn();
   }).catch(err=>{
     console.error(err);
-    toast('Google sign-in fail ho gaya: '+(err.message||'kuch ghalat hua'),'error');
+    const c=(err&&err.code)||'';
+    // Mobile browsers/PWA aksar popup block kar dete hain — to seedha redirect wale tareeqe par jao
+    if(/popup-blocked|popup-closed-by-user|cancelled-popup-request|operation-not-supported|web-storage-unsupported/.test(c)){
+      toast('Popup nahi khula — doosre tareeqe se login ho raha hai…','');
+      try{fbAuth.signInWithRedirect(provider);return;}catch(e2){console.error(e2);}
+    }
+    toast('Google sign-in fail ho gaya ['+(c||'unknown')+']: '+(err.message||'kuch ghalat hua'),'error');
   }).finally(()=>{if(btn)btn.disabled=false;});
 }
 
@@ -2030,6 +2036,10 @@ window.addEventListener('beforeunload',flushPendingSyncNow);
 window.addEventListener('online',()=>{fbRetryDelay=3000;syncEntriesIncremental();if(fbPendingFields)fbSendPending();});
 
 if(FIREBASE_ENABLED && fbAuth){
+  fbAuth.getRedirectResult().catch(err=>{
+    console.error('redirect login',err);
+    try{toast('Login fail ['+((err&&err.code)||'unknown')+']: '+((err&&err.message)||''),'error');}catch(e){}
+  });
   fbAuth.onAuthStateChanged(user=>{
     if(user){
       fbUser=user;
