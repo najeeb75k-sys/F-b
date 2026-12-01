@@ -1583,13 +1583,63 @@ if(FIREBASE_ENABLED){
     // Mobile networks/proxies often stall Firestore's default streaming connection for many seconds, so
     // the server's fresh data arrives very late (phone keeps showing old cache). Auto-detect falls back
     // to long-polling only when streaming fails — normal networks are unaffected.
-    try{fbDb.settings({experimentalAutoDetectLongPolling:true,merge:true});}catch(e){console.warn('Firestore settings skipped',e);}
+    try{fbDb.settings({experimentalForceLongPolling:true,merge:true}); // mobile networks/ISP streaming (WebChannel) ko atka dete hain — seedha long-polling use karo}catch(e){console.warn('Firestore settings skipped',e);}
     fbDb.enablePersistence({synchronizeTabs:true}).catch(()=>{}); // offline cache, ok if it fails (e.g. private window)
   }catch(e){console.error('Firebase init failed',e);}
 }
 
+// ===== SYNC WATCHDOG (atka hua "Syncing..." pakadne ke liye) =====
+let fbSyncSince=0, fbStalled=false, fbStallTimer=null, fbLastSyncErr='', fbQuotaHint=0;
+(function(){ // Firestore SDK kuch errors (quota khatam, etc.) sirf console mein likhta hai — unhein yahan pakad lo
+  ['error','warn'].forEach(function(m){
+    var o=console[m];
+    console[m]=function(){
+      try{
+        var s=Array.prototype.slice.call(arguments).map(function(a){return String((a&&a.message)||a);}).join(' ');
+        if(/resource-exhausted|quota/i.test(s)){fbQuotaHint=Date.now();fbLastSyncErr='resource-exhausted (Firebase quota)';}
+        else if(/permission-denied|unauthenticated/i.test(s)){fbLastSyncErr='permission/login masla';}
+      }catch(e){}
+      return o.apply(console,arguments);
+    };
+  });
+})();
+function fbSyncTrack(state){
+  if(state==='syncing'){
+    if(!fbSyncSince)fbSyncSince=Date.now();
+    if(!fbStallTimer)fbStallTimer=setInterval(function(){
+      if(!fbSyncSince)return;
+      if(typeof fbIsFullySynced==='function'&&fbIsFullySynced()){fbSyncSince=0;fbStalled=false;return;}
+      if(Date.now()-fbSyncSince>20000&&!fbStalled){fbStalled=true;setSyncBadge('syncing');}
+    },4000);
+  }else{fbSyncSince=0;fbStalled=false;}
+}
+function fbSyncDiagnose(){
+  if(!fbUser)return;
+  var pend=[].concat(Object.keys(fbUnsynced||{}),fbPendingFields?Object.keys(fbPendingFields):[]);
+  var secs=fbSyncSince?Math.round((Date.now()-fbSyncSince)/1000):0;
+  var msg='SYNC STATUS\n'+
+    '• Internet: '+(navigator.onLine===false?'BAND (offline)':'chalu')+'\n'+
+    '• Atka hua: '+secs+' second se\n'+
+    '• Upload hone wale entries (batch): '+Object.keys(fbEntriesInflight||{}).length+'\n'+
+    '• Upload hone wale sections: '+(pend.length?Array.from(new Set(pend)).join(', '):'koi nahi')+'\n'+
+    '• Aakhri error: '+(fbLastSyncErr||'koi nahi mila')+'\n\n'+
+    'Aapka data phone mein SAFE hai, jaise hi cloud jawab dega upload ho jayega.\n\n'+
+    'Wajah aksar yeh hoti hai:\n1) Firebase ka free daily quota khatam (Firebase Console > Firestore > Usage dekhein; raat ko reset hota hai)\n2) Phone ka internet kamzor/block\n\n'+
+    'OK dabayein to connection dobara try karun?';
+  if(confirm(msg)){
+    fbRetryDelay=3000;
+    var kick=function(){syncEntriesIncremental();if(fbPendingFields)fbSendPending();};
+    try{fbDb.disableNetwork().then(function(){return fbDb.enableNetwork();}).then(function(){fbSyncSince=Date.now();fbStalled=false;kick();toast('Dobara koshish shuru ho gayi…','');}).catch(kick);}catch(e){kick();}
+  }
+}
+document.addEventListener('click',function(e){
+  var t=e.target&&e.target.closest&&e.target.closest('#syncStatusBadge,#gdriveStatus');
+  if(t&&fbStalled)fbSyncDiagnose();
+});
+
 let fbServerMainOk=false, fbServerEntriesOk=false; // true once each listener got a SERVER snapshot (not cache)
 function setSyncBadge(state){
+  fbSyncTrack(state);
   if(state==='connected' && fbUser && !(fbServerMainOk&&fbServerEntriesOk)){
     const el0=document.getElementById('syncStatusBadge'),bk0=document.getElementById('gdriveStatus');
     const wait=n=>{if(!n)return;n.className='gdrive-status connected';n.textContent=navigator.onLine===false?'🔴 Offline — phone ka saved data':'🔄 Cloud se taaza data aa raha hai…';};
@@ -1604,7 +1654,7 @@ function setSyncBadge(state){
     if(!node)return;
     if(state==='off'){node.className='gdrive-status disconnected';node.textContent='● Not Connected';return;}
     if(state==='connected'){node.className='gdrive-status connected';node.textContent='🟢 Synced — '+(fbUser?fbUser.email:'');}
-    else if(state==='syncing'){node.className='gdrive-status connected';node.textContent='🔄 Syncing...';}
+    else if(state==='syncing'){node.className='gdrive-status connected';node.textContent=fbStalled?'⚠️ Sync atka hai — yahan tap karein':'🔄 Syncing...';}
     else{node.className='gdrive-status disconnected';node.textContent='🔴 Offline';}
   };
   if(el){
@@ -1715,6 +1765,7 @@ function fbStable(o){
 }
 function fbReportSyncError(err){
   console.error('Cloud sync error',err);
+  fbLastSyncErr=String((err&&(err.code||err.message))||'unknown');
   const now=Date.now();
   if(now-fbLastErrToast>60000){
     fbLastErrToast=now;
@@ -1743,6 +1794,7 @@ function attachCloudSync(){
       const keep=fbFieldIsUnsynced; // local edit not confirmed yet -> do NOT overwrite it with older cloud data
       let needMigrationPush=false;
       fbApplyingRemote=true;window.__lastSent={};
+      try{
       if(!keep('accounts') && Array.isArray(data.accounts))accounts=data.accounts;
       if(!keep('cfg') && data.cfg)cfg={...cfg,...data.cfg};
       if(!keep('recycleBin') && Array.isArray(data.recycleBin))recycleBin=data.recycleBin;
@@ -1754,7 +1806,7 @@ function attachCloudSync(){
       // ONE-TIME MIGRATION: older versions kept the whole Cashbook ledger as one big array field here.
       // SAFE: sirf tab chale jab na local cfg mein aur na CLOUD cfg mein 'migrated' flag ho. Pehle yeh sirf local flag dekhta tha,
       // to purani/offline device par 2 mahine purana `entries` array naye data ko overwrite kar deta tha.
-      const cloudMigrated=!!(data.cfg && data.cfg._entriesSubcolMigrated);
+      var cloudMigrated=!!(data.cfg && data.cfg._entriesSubcolMigrated);
       if(cloudMigrated && !cfg._entriesSubcolMigrated){cfg._entriesSubcolMigrated=true;DB.set('cargo_cfg',cfg);}
       if(Array.isArray(data.entries) && data.entries.length>0 && !cfg._entriesSubcolMigrated && !cloudMigrated){
         entries=data.entries;
@@ -1770,7 +1822,7 @@ function attachCloudSync(){
       if(!keep('summaryTopAccounts'))DB.set('summary_top_accounts',summaryTopAccounts);
       if(!keep('tpRows'))DB.set('cargo_tp_rows',tpRows);
       if(!keep('obRows'))DB.set('cargo_ob_rows',obRows);
-      fbApplyingRemote=false;
+      }catch(ex){console.error('main snapshot handler',ex);}finally{fbApplyingRemote=false;}
       // (pushes must happen AFTER fbApplyingRemote is reset, otherwise pushToCloud ignores them)
       if(needMigrationPush)pushToCloud({entries,cfg});
       // Changes left over from a previous session (tab was closed before the server confirmed them): upload now.
@@ -1808,6 +1860,7 @@ function attachEntriesSync(){
     // "always", and other-device changes in that window were lost). Instead each change is checked.
     let changed=false;
     fbApplyingRemote=true;window.__lastSent={};
+    try{
     const idxMap=new Map(entries.map((e,i)=>[e.id,i]));
     snap.docChanges().forEach(chg=>{
       if(chg.doc.metadata.hasPendingWrites)return; // echo of OUR OWN not-yet-confirmed write — local copy is already right
@@ -1843,7 +1896,7 @@ function attachEntriesSync(){
       saveCloudEntriesSnapshot();
       refreshUIAfterCloudChange();
     }
-    fbApplyingRemote=false;
+    }catch(ex){console.error('entries snapshot handler',ex);}finally{fbApplyingRemote=false;}
     setSyncBadge(fbIsFullySynced()?'connected':'syncing');
   }, err=>{
     console.error('Entries sync error',err);
