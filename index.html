@@ -1803,7 +1803,6 @@ function attachCloudSync(){
 // (chand docs), poori Cashbook nahi. Delete ab "tombstone" (`_del:true`) banta hai taake doosre devices ko pata chale.
 // Poori Cashbook sirf pehli dafa (ya har 14 din baad) ek baar download hoti hai. Koi bhi masla aaye to purana
 // tareeqa (poori collection sunna) automatic fallback hai.
-const FB_MARK_ID='zz_sync_marker';
 let fbEntriesGen=0;
 function fbLsGet(k){try{return localStorage.getItem(k);}catch(e){return null;}}
 function fbLsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
@@ -1815,53 +1814,33 @@ function attachEntriesSync(){
   if(fbEntriesUnsub){fbEntriesUnsub();fbEntriesUnsub=null;}
   const gen=++fbEntriesGen;
   const col=fbDb.collection('cargo_data').doc(fbUser.uid).collection('entries');
-  // SAFE MODE: pehle jaisa — poori collection sunna (koi marker/cursor/pehli-load ka intezar nahi). Naya handler
-  // purane `_del`/`_u`/marker docs ko tolerate karta hai. (Incremental tareeqa data check hone ke baad dobara aayega.)
-  fbListenEntries(col,null,gen);
-  return;
   const cur=Number(fbLsGet(fbCursorKey()))||0;
   const fullAt=Number(fbLsGet(fbFullKey()))||0;
   const haveLocal=entries.length>0 && Object.keys(cloudEntriesSnapshot).length>0;
+  // Roz ka raasta: is device par pehle se poora data hai -> sirf `_u` cursor ke baad badli hui entries suno.
+  // (1 ghanta peeche se shuru, taake clock ka thoda farq ya der se pohanchne wali entry na chhute.)
   if(cur>0 && haveLocal && (Date.now()-fullAt)<14*86400000){
-    fbListenEntries(col,cur-60000,gen);   // roz ka raasta: sirf naye/badle hue docs
+    fbListenEntries(col,cur-3600000,gen);
     return;
   }
-  fbFirstEntriesLoad(col,gen);            // pehli dafa: poori download + cursor set
+  // Pehli dafa (ya har 14 din baad): poori collection sunna — ye BILKUL pehle jaisa hai aur kisi write ka intezar nahi karta.
+  fbListenEntries(col,null,gen);
 }
 
-function fbFirstEntriesLoad(col,gen){
-  const uid=fbUser.uid;
-  const mark=col.doc(FB_MARK_ID);
-  mark.set({id:FB_MARK_ID,_del:true,_u:firebase.firestore.FieldValue.serverTimestamp()})
-    .then(()=>mark.get({source:'server'}))
-    .then(ms=>{
-      const u=ms.exists&&ms.data()._u;
-      const t=u&&u.toMillis?u.toMillis():0;
-      if(!t)throw new Error('server time nahi mila');
-      return col.get({source:'server'}).then(snap=>({snap,t}));
-    })
-    .then(({snap,t})=>{
-      if(gen!==fbEntriesGen||!fbUser||fbUser.uid!==uid)return;
-      fbServerEntriesOk=true;
-      fbProcessEntriesSnap(snap,false);
-      fbLsSet(fbCursorKey(),String(t));
-      fbLsSet(fbFullKey(),String(Date.now()));
-      fbListenEntries(col,t-60000,gen);
-      setSyncBadge(fbIsFullySynced()?'connected':'syncing');
-    })
-    .catch(err=>{
-      console.error('Entries first load failed — purana tareeqa (poori collection) use ho raha hai',err);
-      if(gen!==fbEntriesGen||!fbUser||fbUser.uid!==uid)return;
-      fbListenEntries(col,null,gen);
-    });
-}
-
+let fbFullMarked=false;
 function fbListenEntries(col,cursorMs,gen){
   if(gen!==fbEntriesGen)return;
+  fbFullMarked=false;
   const q=cursorMs?col.where('_u','>',firebase.firestore.Timestamp.fromMillis(cursorMs)):col;
   fbEntriesUnsub=q.onSnapshot({includeMetadataChanges:true}, snap=>{
     if(!snap.metadata.fromCache)fbServerEntriesOk=true;
     fbProcessEntriesSnap(snap,!!cursorMs);
+    // poori collection ka pehla SERVER snapshot aa gaya = ab is device par sab kuch hai -> agli dafa sirf badli hui entries
+    if(!cursorMs && !snap.metadata.fromCache && !fbFullMarked){
+      fbFullMarked=true;
+      const now=String(Date.now());
+      fbLsSet(fbFullKey(),now);fbLsSet(fbCursorKey(),now);
+    }
     setSyncBadge(fbIsFullySynced()?'connected':'syncing');
   }, err=>{
     console.error('Entries sync error',err);
@@ -2013,8 +1992,9 @@ function _syncEntriesCore(currentIds,toWrite){
     p=p.then(()=>{
       const batch=fbDb.batch();
       chunk.forEach(op=>{
-        if(op.op==='set')batch.set(col.doc(String(op.id)),JSON.parse(op.json));
-        else batch.delete(col.doc(String(op.id)));
+        const ref=col.doc(String(op.id)),TS=firebase.firestore.FieldValue.serverTimestamp();
+        if(op.op==='set'){const o=JSON.parse(op.json);o._u=TS;batch.set(ref,o);}   // _u = server time (doosre devices sirf badle hue docs padhte hain)
+        else batch.set(ref,{id:op.id,_del:true,_u:TS});                          // delete = tombstone, taake doosre devices ko delete ka pata chale
       });
       return batch.commit().then(()=>{
         chunk.forEach(op=>{
