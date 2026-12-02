@@ -1798,57 +1798,129 @@ function attachCloudSync(){
 }
 
 // Cashbook entries live in their own per-entry subcollection (cargo_data/{uid}/entries/{id}).
+// ===== ENTRIES SYNC — sirf BADLI HUI entries download hoti hain (Firebase reads bachane ke liye) =====
+// Har entry doc par `_u` (server time) likha jata hai. Roz-marra app sirf `_u > cursor` wali entries sunta hai
+// (chand docs), poori Cashbook nahi. Delete ab "tombstone" (`_del:true`) banta hai taake doosre devices ko pata chale.
+// Poori Cashbook sirf pehli dafa (ya har 14 din baad) ek baar download hoti hai. Koi bhi masla aaye to purana
+// tareeqa (poori collection sunna) automatic fallback hai.
+const FB_MARK_ID='zz_sync_marker';
+let fbEntriesGen=0;
+function fbLsGet(k){try{return localStorage.getItem(k);}catch(e){return null;}}
+function fbLsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
+function fbCursorKey(){return 'cargo_entries_cursor_'+(fbUser?fbUser.uid:'');}
+function fbFullKey(){return 'cargo_entries_fullat_'+(fbUser?fbUser.uid:'');}
+
 function attachEntriesSync(){
   if(!fbUser||!fbDb)return;
-  if(fbEntriesUnsub)fbEntriesUnsub();
+  if(fbEntriesUnsub){fbEntriesUnsub();fbEntriesUnsub=null;}
+  const gen=++fbEntriesGen;
   const col=fbDb.collection('cargo_data').doc(fbUser.uid).collection('entries');
-  fbEntriesUnsub=col.onSnapshot({includeMetadataChanges:true}, snap=>{
-    if(!snap.metadata.fromCache)fbServerEntriesOk=true;
-    // NOTE: we no longer drop the whole snapshot while writes are pending (on a slow net that is
-    // "always", and other-device changes in that window were lost). Instead each change is checked.
-    let changed=false;
-    fbApplyingRemote=true;window.__lastSent={};
-    const idxMap=new Map(entries.map((e,i)=>[e.id,i]));
-    snap.docChanges().forEach(chg=>{
-      if(chg.doc.metadata.hasPendingWrites)return; // echo of OUR OWN not-yet-confirmed write — local copy is already right
-      const d=chg.doc.data();
-      const idx=idxMap.has(d.id)?idxMap.get(d.id):-1;
-      const rec=cloudEntriesSnapshot[d.id];   // JSON of this entry as last confirmed on the server (undefined = never)
-      if(chg.type==='removed'){
-        // I edited this entry locally and the edit isn't uploaded yet -> keep my version (it will be re-uploaded)
-        if(idx>=0 && rec!==undefined && JSON.stringify(entries[idx])!==rec)return;
-        cloudEntriesSnapshot[d.id]=undefined;delete cloudEntriesSnapshot[d.id];
-        if(idx>=0){
-          entries.splice(idx,1);
-          idxMap.delete(d.id);
-          idxMap.forEach((v,k)=>{if(v>idx)idxMap.set(k,v-1);});
-          changed=true;
-        }
-      }else{
-        // I deleted this entry locally and the delete isn't uploaded yet -> don't bring it back
-        if(idx<0 && rec!==undefined)return;
-        // I edited it locally and the edit isn't uploaded yet -> my edit wins
-        if(idx>=0 && rec!==undefined && JSON.stringify(entries[idx])!==rec)return;
-        if(idx>=0 && fbStable(entries[idx])===fbStable(d)){
-          cloudEntriesSnapshot[d.id]=JSON.stringify(entries[idx]); // identical data (just an ack/metadata event) — nothing to redraw
-          return;
-        }
-        cloudEntriesSnapshot[d.id]=JSON.stringify(d);
-        if(idx>=0)entries[idx]=d; else {entries.push(d);idxMap.set(d.id,entries.length-1);}
-        changed=true;
-      }
+  const cur=Number(fbLsGet(fbCursorKey()))||0;
+  const fullAt=Number(fbLsGet(fbFullKey()))||0;
+  const haveLocal=entries.length>0 && Object.keys(cloudEntriesSnapshot).length>0;
+  if(cur>0 && haveLocal && (Date.now()-fullAt)<14*86400000){
+    fbListenEntries(col,cur-60000,gen);   // roz ka raasta: sirf naye/badle hue docs
+    return;
+  }
+  fbFirstEntriesLoad(col,gen);            // pehli dafa: poori download + cursor set
+}
+
+function fbFirstEntriesLoad(col,gen){
+  const uid=fbUser.uid;
+  const mark=col.doc(FB_MARK_ID);
+  mark.set({id:FB_MARK_ID,_del:true,_u:firebase.firestore.FieldValue.serverTimestamp()})
+    .then(()=>mark.get({source:'server'}))
+    .then(ms=>{
+      const u=ms.exists&&ms.data()._u;
+      const t=u&&u.toMillis?u.toMillis():0;
+      if(!t)throw new Error('server time nahi mila');
+      return col.get({source:'server'}).then(snap=>({snap,t}));
+    })
+    .then(({snap,t})=>{
+      if(gen!==fbEntriesGen||!fbUser||fbUser.uid!==uid)return;
+      fbServerEntriesOk=true;
+      fbProcessEntriesSnap(snap,false);
+      fbLsSet(fbCursorKey(),String(t));
+      fbLsSet(fbFullKey(),String(Date.now()));
+      fbListenEntries(col,t-60000,gen);
+      setSyncBadge(fbIsFullySynced()?'connected':'syncing');
+    })
+    .catch(err=>{
+      console.error('Entries first load failed — purana tareeqa (poori collection) use ho raha hai',err);
+      if(gen!==fbEntriesGen||!fbUser||fbUser.uid!==uid)return;
+      fbListenEntries(col,null,gen);
     });
-    if(changed){
-      DB.set('cargo_entries',entries);
-      saveCloudEntriesSnapshot();
-      refreshUIAfterCloudChange();
-    }
-    fbApplyingRemote=false;
+}
+
+function fbListenEntries(col,cursorMs,gen){
+  if(gen!==fbEntriesGen)return;
+  const q=cursorMs?col.where('_u','>',firebase.firestore.Timestamp.fromMillis(cursorMs)):col;
+  fbEntriesUnsub=q.onSnapshot({includeMetadataChanges:true}, snap=>{
+    if(!snap.metadata.fromCache)fbServerEntriesOk=true;
+    fbProcessEntriesSnap(snap,!!cursorMs);
     setSyncBadge(fbIsFullySynced()?'connected':'syncing');
   }, err=>{
     console.error('Entries sync error',err);
     setSyncBadge('offline');
   });
+}
+
+function fbProcessEntriesSnap(snap,track){
+  // NOTE: we no longer drop the whole snapshot while writes are pending (on a slow net that is
+  // "always", and other-device changes in that window were lost). Instead each change is checked.
+  let changed=false,maxU=0;
+  fbApplyingRemote=true;window.__lastSent={};
+  try{
+    let idxMap=new Map(entries.map((e,i)=>[e.id,i]));
+    snap.docChanges().forEach(chg=>{
+      if(chg.doc.metadata.hasPendingWrites)return; // echo of OUR OWN not-yet-confirmed write — local copy is already right
+      let d=chg.doc.data();
+      const isDel=chg.type==='removed'||d._del===true;
+      if(d._u&&d._u.toMillis){const m=d._u.toMillis();if(m>maxU)maxU=m;}
+      if('_u' in d||'_del' in d){d=Object.assign({},d);delete d._u;delete d._del;}
+      const key=chg.doc.id;
+      if(isDel){
+        const idx=entries.findIndex(e=>e&&String(e.id)===key);
+        const rec=cloudEntriesSnapshot[key];
+        // I edited this entry locally and the edit isn't uploaded yet -> keep my version (it will be re-uploaded)
+        if(idx>=0 && rec!==undefined && JSON.stringify(entries[idx])!==rec)return;
+        delete cloudEntriesSnapshot[key];
+        if(idx>=0){
+          entries.splice(idx,1);
+          idxMap=new Map(entries.map((e,i)=>[e.id,i]));
+          changed=true;
+        }
+        return;
+      }
+      if(d.id===undefined||d.id===null)return;
+      const idx=idxMap.has(d.id)?idxMap.get(d.id):-1;
+      const rec=cloudEntriesSnapshot[d.id];   // JSON of this entry as last confirmed on the server (undefined = never)
+      // I deleted this entry locally and the delete isn't uploaded yet -> don't bring it back
+      if(idx<0 && rec!==undefined)return;
+      // I edited it locally and the edit isn't uploaded yet -> my edit wins
+      if(idx>=0 && rec!==undefined && JSON.stringify(entries[idx])!==rec)return;
+      if(idx>=0 && fbStable(entries[idx])===fbStable(d)){
+        cloudEntriesSnapshot[d.id]=JSON.stringify(entries[idx]); // identical data (just an ack/metadata event) — nothing to redraw
+        return;
+      }
+      cloudEntriesSnapshot[d.id]=JSON.stringify(d);
+      if(idx>=0)entries[idx]=d; else {entries.push(d);idxMap.set(d.id,entries.length-1);}
+      changed=true;
+    });
+    if(track&&maxU>0){
+      const c=Number(fbLsGet(fbCursorKey()))||0;
+      if(maxU>c)fbLsSet(fbCursorKey(),String(maxU));
+    }
+    if(changed){
+      DB.set('cargo_entries',entries);
+      saveCloudEntriesSnapshot();
+      refreshUIAfterCloudChange();
+    }
+  }catch(ex){
+    console.error('entries snapshot handler',ex);
+  }finally{
+    fbApplyingRemote=false;
+  }
 }
 
 // pushToCloud only sends the specific field(s) that were changed. Pending fields accumulate across the
@@ -1937,8 +2009,9 @@ function _syncEntriesCore(currentIds,toWrite){
     p=p.then(()=>{
       const batch=fbDb.batch();
       chunk.forEach(op=>{
-        if(op.op==='set')batch.set(col.doc(String(op.id)),JSON.parse(op.json));
-        else batch.delete(col.doc(String(op.id)));
+        const ref=col.doc(String(op.id)),TS=firebase.firestore.FieldValue.serverTimestamp();
+        if(op.op==='set'){const o=JSON.parse(op.json);o._u=TS;batch.set(ref,o);}   // _u = server time (doosre devices sirf badle hue docs padhte hain)
+        else batch.set(ref,{id:op.id,_del:true,_u:TS});                          // delete = tombstone, taake doosre devices ko delete ka pata chale
       });
       return batch.commit().then(()=>{
         chunk.forEach(op=>{
