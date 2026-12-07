@@ -1552,6 +1552,9 @@ let fbApp=null, fbAuth=null, fbDb=null, fbUser=null, fbUnsub=null, fbEntriesUnsu
 // at this point in the script — this line runs before that.)
 // Server par "last confirmed" entry ka chhota fingerprint (hash). Pehle yahan har entry ka POORA JSON dobara save hota tha,
 // jis se localStorage (5MB limit) bhar jati thi. Ab sirf ~20 character ka hash save hota hai.
+// Entries ka ek hi (sab devices par same) tarteeb: id ke hisaab se. id = banne ka waqt (uid()), to ye 'banne ki tarteeb' hai.
+// Pehle har device par array ki tarteeb alag ho jati thi (jo entry jab pohanchi usi tarteeb se), is liye Cashbook mein same-date entries ka number/position badal jata tha.
+function fbById(a,b){var x=String(a&&a.id),y=String(b&&b.id);return x<y?-1:(x>y?1:0);}
 function fbHash(str){var h1=0xdeadbeef,h2=0x41c6ce57;for(var i=0,ch;i<str.length;i++){ch=str.charCodeAt(i);h1=Math.imul(h1^ch,2654435761);h2=Math.imul(h2^ch,1597334677);}h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909);h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909);return 'h'+(4294967296*(2097151&h2)+(h1>>>0)).toString(36)+'.'+str.length.toString(36);}
 let cloudEntriesSnapshot=(()=>{
   try{
@@ -1928,6 +1931,7 @@ function fbProcessEntriesSnap(snap,track){
     });
     if(track&&maxU>0)fbQueueCursor(maxU,0);
     if(changed){
+      entries.sort(fbById);
       DB.set('cargo_entries',entries);
       saveCloudEntriesSnapshot();
       refreshUIAfterCloudChange();
@@ -2144,6 +2148,7 @@ function renderLastLogin(){
 // ===================== DATA =====================
 const DB = { get:(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d;}catch(e){return d;}}, set:(k,v)=>{localStorage.setItem(k,JSON.stringify(v));if(/^(cargo_(entries|accounts|cfg|paid_accounts|paid_entries|tp_rows|ob_rows|recycle))$/.test(k)){window.__dv=(window.__dv||1)+1;if(window.schedulePrerender)window.schedulePrerender();}} };
 let entries = DB.get('cargo_entries',[]);
+if(Array.isArray(entries))entries.sort(fbById);
 let accounts = DB.get('cargo_accounts',[]);
 let cfg = DB.get('cargo_cfg',{company:'Farman & Brothers Cargo Service',user:'admin',pass:'admin123',curr:'Rs.',lang:'urdu',staffUser:'staff',staffPass:'staff123'});
 let isStaffUser=false; // true = restricted login, can only see Summary + Print pages
