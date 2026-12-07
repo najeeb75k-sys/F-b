@@ -1550,7 +1550,16 @@ let fbApp=null, fbAuth=null, fbDb=null, fbUser=null, fbUnsub=null, fbEntriesUnsu
 // pushed back into the Cashbook — which is exactly the "deleted entry comes back" bug.
 // (Read directly via localStorage here, not the DB helper below, because DB isn't defined yet
 // at this point in the script — this line runs before that.)
-let cloudEntriesSnapshot=(()=>{try{return JSON.parse(localStorage.getItem('cargo_cloud_entries_snapshot'))||{};}catch(e){return {};}})();
+// Server par "last confirmed" entry ka chhota fingerprint (hash). Pehle yahan har entry ka POORA JSON dobara save hota tha,
+// jis se localStorage (5MB limit) bhar jati thi. Ab sirf ~20 character ka hash save hota hai.
+function fbHash(str){var h1=0xdeadbeef,h2=0x41c6ce57;for(var i=0,ch;i<str.length;i++){ch=str.charCodeAt(i);h1=Math.imul(h1^ch,2654435761);h2=Math.imul(h2^ch,1597334677);}h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909);h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909);return 'h'+(4294967296*(2097151&h2)+(h1>>>0)).toString(36)+'.'+str.length.toString(36);}
+let cloudEntriesSnapshot=(()=>{
+  try{
+    const o=JSON.parse(localStorage.getItem('cargo_cloud_entries_snapshot'))||{};
+    Object.keys(o).forEach(k=>{const v=o[k];if(typeof v==='string'&&!/^h[0-9a-z]+\.[0-9a-z]+$/.test(v))o[k]=fbHash(v);});  // purane (poore JSON wale) records ko hash mein badlo
+    return o;
+  }catch(e){return {};}
+})();
 // ---- Deferred localStorage persistence ----
 // Pehle har cell edit par poora entries/accounts/paidEntries/snapshot JSON.stringify ho kar localStorage mein
 // likha jata tha (synchronously, typing ke beech). Ab changes ko 300ms ke liye jama karke EK baar likhte hain.
@@ -1566,9 +1575,30 @@ function persistFlushNow(){
   clearTimeout(_pTimer);_pTimer=null;
   var d=_pDirty;_pDirty={};
   Object.keys(d).forEach(function(k){
-    try{ if(_PGET[k])localStorage.setItem(k,JSON.stringify(_PGET[k]())); }
-    catch(e){console.error('persist failed',k,e);}
+    try{ if(_PGET[k]){localStorage.setItem(k,JSON.stringify(_PGET[k]()));if(k==='cargo_entries')window.__persistBad=false;} }
+    catch(e){
+      console.error('persist failed',k,e);
+      if(k==='cargo_entries')window.__persistBad=true;
+      if(!window.__quotaWarned&&e&&(e.name==='QuotaExceededError'||/quota/i.test(String(e.message)))){
+        window.__quotaWarned=true;
+        try{toast('⚠️ Is device ki storage bhar gayi — data sirf cloud mein safe hai. Backup le lein aur browser ka purana data saaf karein.','error');}catch(e2){}
+      }
+    }
   });
+  // Entries ka "cursor" tabhi aage badhao jab entries local mein sahi save ho chuki hon (warna agli dafa kuch entries chhut jati)
+  if(window.__fbCur&&!window.__persistBad){
+    var p=window.__fbCur;window.__fbCur=null;
+    try{
+      var key=fbCursorKey(),old=Number(localStorage.getItem(key))||0;
+      if(p.full){localStorage.setItem(key,String(p.c));localStorage.setItem(fbFullKey(),String(p.full));}
+      else if(p.c>old)localStorage.setItem(key,String(p.c));
+    }catch(e){}
+  }
+}
+function fbQueueCursor(c,full){
+  var p=window.__fbCur||(window.__fbCur={});
+  if(full){p.full=full;p.c=c;}else if(!p.c||c>p.c)p.c=c;
+  persistLater(['cargo_cloud_entries_snapshot']);
 }
 document.addEventListener('visibilitychange',function(){if(document.hidden)persistFlushNow();});
 window.addEventListener('pagehide',persistFlushNow);
@@ -1715,6 +1745,12 @@ function fbStable(o){
 }
 function fbReportSyncError(err){
   console.error('Cloud sync error',err);
+  if(err&&/INTERNAL ASSERTION FAILED/i.test(String(err.message||err))){
+    try{
+      const last=Number(sessionStorage.getItem('cargo_assert_reload'))||0;
+      if(Date.now()-last>600000){sessionStorage.setItem('cargo_assert_reload',String(Date.now()));toast('Firebase connection ruk gaya — page khud reload ho raha hai…','error');setTimeout(()=>location.reload(),2500);return;}
+    }catch(e){}
+  }
   const now=Date.now();
   if(now-fbLastErrToast>60000){
     fbLastErrToast=now;
@@ -1838,8 +1874,8 @@ function fbListenEntries(col,cursorMs,gen){
     // poori collection ka pehla SERVER snapshot aa gaya = ab is device par sab kuch hai -> agli dafa sirf badli hui entries
     if(!cursorMs && !snap.metadata.fromCache && !fbFullMarked){
       fbFullMarked=true;
-      const now=String(Date.now());
-      fbLsSet(fbFullKey(),now);fbLsSet(fbCursorKey(),now);
+      const now=Date.now();
+      fbQueueCursor(now,now);
     }
     setSyncBadge(fbIsFullySynced()?'connected':'syncing');
   }, err=>{
@@ -1866,7 +1902,7 @@ function fbProcessEntriesSnap(snap,track){
         const idx=entries.findIndex(e=>e&&String(e.id)===key);
         const rec=cloudEntriesSnapshot[key];
         // I edited this entry locally and the edit isn't uploaded yet -> keep my version (it will be re-uploaded)
-        if(idx>=0 && rec!==undefined && JSON.stringify(entries[idx])!==rec)return;
+        if(idx>=0 && rec!==undefined && fbHash(JSON.stringify(entries[idx]))!==rec)return;
         delete cloudEntriesSnapshot[key];
         if(idx>=0){
           entries.splice(idx,1);
@@ -1881,19 +1917,16 @@ function fbProcessEntriesSnap(snap,track){
       // I deleted this entry locally and the delete isn't uploaded yet -> don't bring it back
       if(idx<0 && rec!==undefined)return;
       // I edited it locally and the edit isn't uploaded yet -> my edit wins
-      if(idx>=0 && rec!==undefined && JSON.stringify(entries[idx])!==rec)return;
+      if(idx>=0 && rec!==undefined && fbHash(JSON.stringify(entries[idx]))!==rec)return;
       if(idx>=0 && fbStable(entries[idx])===fbStable(d)){
-        cloudEntriesSnapshot[d.id]=JSON.stringify(entries[idx]); // identical data (just an ack/metadata event) — nothing to redraw
+        cloudEntriesSnapshot[d.id]=fbHash(JSON.stringify(entries[idx])); // identical data (just an ack/metadata event) — nothing to redraw
         return;
       }
-      cloudEntriesSnapshot[d.id]=JSON.stringify(d);
+      cloudEntriesSnapshot[d.id]=fbHash(JSON.stringify(d));
       if(idx>=0)entries[idx]=d; else {entries.push(d);idxMap.set(d.id,entries.length-1);}
       changed=true;
     });
-    if(track&&maxU>0){
-      const c=Number(fbLsGet(fbCursorKey()))||0;
-      if(maxU>c)fbLsSet(fbCursorKey(),String(maxU));
-    }
+    if(track&&maxU>0)fbQueueCursor(maxU,0);
     if(changed){
       DB.set('cargo_entries',entries);
       saveCloudEntriesSnapshot();
@@ -1968,7 +2001,7 @@ function syncEntriesIncremental(){
   (function step(){
     if(run!==_seRun)return;
     var end=Math.min(i+1500,list.length);
-    for(;i<end;i++){var e=list[i];if(!e||!e.id)continue;currentIds.add(e.id);var json=JSON.stringify(e);if(cloudEntriesSnapshot[e.id]!==json&&fbEntriesInflight[e.id]!==json)toWrite.push({e:e,json:json});}
+    for(;i<end;i++){var e=list[i];if(!e||!e.id)continue;currentIds.add(e.id);var json=JSON.stringify(e);if(cloudEntriesSnapshot[e.id]!==fbHash(json)&&fbEntriesInflight[e.id]!==json)toWrite.push({e:e,json:json});}
     if(i<list.length){setTimeout(step,0);return;}
     _syncEntriesCore(currentIds,toWrite);
   })();
@@ -1998,7 +2031,7 @@ function _syncEntriesCore(currentIds,toWrite){
       });
       return batch.commit().then(()=>{
         chunk.forEach(op=>{
-          if(op.op==='set'){cloudEntriesSnapshot[op.id]=op.json;if(fbEntriesInflight[op.id]===op.json)delete fbEntriesInflight[op.id];}
+          if(op.op==='set'){cloudEntriesSnapshot[op.id]=fbHash(op.json);if(fbEntriesInflight[op.id]===op.json)delete fbEntriesInflight[op.id];}
           else{delete cloudEntriesSnapshot[op.id];delete fbEntriesDelInflight[op.id];}
         });
         saveCloudEntriesSnapshot();
