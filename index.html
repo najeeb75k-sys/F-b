@@ -1577,7 +1577,8 @@ function persistLater(keys){
 function persistFlushNow(){
   clearTimeout(_pTimer);_pTimer=null;
   var d=_pDirty;_pDirty={};
-  Object.keys(d).forEach(function(k){
+  Object.keys(d).sort(function(a,b){return (b==='cargo_entries')-(a==='cargo_entries');}).forEach(function(k){
+    if(k==='cargo_cloud_entries_snapshot'&&window.__persistBad)return; // entries save nahi hui to unki "confirmed" list bhi purani hi rehne do
     try{ if(_PGET[k]){localStorage.setItem(k,JSON.stringify(_PGET[k]()));if(k==='cargo_entries')window.__persistBad=false;} }
     catch(e){
       console.error('persist failed',k,e);
@@ -1855,7 +1856,19 @@ function attachEntriesSync(){
   const col=fbDb.collection('cargo_data').doc(fbUser.uid).collection('entries');
   const cur=Number(fbLsGet(fbCursorKey()))||0;
   const fullAt=Number(fbLsGet(fbFullKey()))||0;
-  const haveLocal=entries.length>0 && Object.keys(cloudEntriesSnapshot).length>0;
+  let haveLocal=entries.length>0 && Object.keys(cloudEntriesSnapshot).length>0;
+  // SAFETY: agar "cloud mein confirmed" list mein bohat saari entries is device par maujood hi nahi, to local data adhoora/purana hai
+  // (jaise browser ki storage bhar jane se save nahi ho saka). Aise mein unhein "delete hui" na samjho — cloud se poora dobara lo.
+  const snapIds=Object.keys(cloudEntriesSnapshot);
+  if(snapIds.length>25){
+    const have=new Set(entries.map(e=>String(e&&e.id)));
+    const missing=snapIds.filter(id=>!have.has(id));
+    if(missing.length>25 && missing.length>0.05*snapIds.length){
+      missing.forEach(id=>{delete cloudEntriesSnapshot[id];});
+      saveCloudEntriesSnapshot();
+      haveLocal=false;
+    }
+  }
   // Roz ka raasta: is device par pehle se poora data hai -> sirf `_u` cursor ke baad badli hui entries suno.
   // (1 ghanta peeche se shuru, taake clock ka thoda farq ya der se pohanchne wali entry na chhute.)
   if(cur>0 && haveLocal && (Date.now()-fullAt)<14*86400000){
@@ -2013,7 +2026,22 @@ function syncEntriesIncremental(){
 function _syncEntriesCore(currentIds,toWrite){
   if(!fbUser||!fbDb)return;
   const col=fbDb.collection('cargo_data').doc(fbUser.uid).collection('entries');
-  const toDelete=Object.keys(cloudEntriesSnapshot).filter(id=>!currentIds.has(id) && !fbEntriesDelInflight[id]);
+  let toDelete=Object.keys(cloudEntriesSnapshot).filter(id=>!currentIds.has(id) && !fbEntriesDelInflight[id]);
+  // SAFETY: itni saari entries ek saath delete hona ghalat-fehmi ki nishani hai (jaise is device par poora data abhi load nahi hua).
+  // Cloud se kuch bhi delete karne se pehle poochho; "Cancel" par entries cloud se wapas aa jati hain.
+  if(toDelete.length>25 && toDelete.length>0.1*Object.keys(cloudEntriesSnapshot).length){
+    const ids=toDelete;
+    let okDel=false;
+    try{okDel=confirm('⚠️ '+ids.length+' entries cloud se DELETE hone wali hain, kyunke ye is device par nahi mil rahin.\n\nAgar aap ne khud itni entries delete nahi ki to "Cancel" dabayein — entries cloud se wapas aa jayengi.\n\nOK = delete kar do   |   Cancel = wapas le aao');}catch(e){okDel=false;}
+    if(!okDel){
+      ids.forEach(id=>{delete cloudEntriesSnapshot[id];});
+      saveCloudEntriesSnapshot();
+      fbLsSet(fbCursorKey(),'0');fbLsSet(fbFullKey(),'0');
+      toDelete=[];
+      try{toast('Entries cloud se wapas la rahe hain…','');}catch(e){}
+      setTimeout(()=>{try{attachEntriesSync();}catch(e){console.error(e);}},0);
+    }
+  }
   if(toWrite.length===0 && toDelete.length===0)return;
   setSyncBadge('syncing');
   const ops=[
