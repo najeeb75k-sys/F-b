@@ -1555,6 +1555,18 @@ let fbApp=null, fbAuth=null, fbDb=null, fbUser=null, fbUnsub=null, fbEntriesUnsu
 // Entries ka ek hi (sab devices par same) tarteeb: id ke hisaab se. id = banne ka waqt (uid()), to ye 'banne ki tarteeb' hai.
 // Pehle har device par array ki tarteeb alag ho jati thi (jo entry jab pohanchi usi tarteeb se), is liye Cashbook mein same-date entries ka number/position badal jata tha.
 function fbById(a,b){var x=String(a&&a.id),y=String(b&&b.id);return x<y?-1:(x>y?1:0);}
+// Accounts/Paid/TP/OB waghera poore ARRAY ki tarah save hote hain (ek field = poori list). Pehle jis device par "unsynced" tag hota
+// wo cloud ki list ko ignore kar ke apni (purani) poori list upload kar deta tha — aur doosre devices ke naye accounts GHAYAB ho jate the.
+// Ab: dono lists ko `id` ke hisaab se milao (local jeet'ta hai, cloud ke naye items bhi rahte hain).
+function fbMergeById(cloud,local){
+  if(!Array.isArray(cloud))return local;
+  if(!Array.isArray(local))return cloud;
+  const hasId=function(x){return x&&x.id!==undefined&&x.id!==null;};
+  if(!cloud.every(hasId)||!local.every(hasId))return local;   // id nahi hai to purana tareeqa
+  const seen=new Set(local.map(function(x){return String(x.id);}));
+  const extra=cloud.filter(function(x){return !seen.has(String(x.id));});
+  return extra.length?local.concat(extra):local;
+}
 function fbHash(str){var h1=0xdeadbeef,h2=0x41c6ce57;for(var i=0,ch;i<str.length;i++){ch=str.charCodeAt(i);h1=Math.imul(h1^ch,2654435761);h2=Math.imul(h2^ch,1597334677);}h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909);h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909);return 'h'+(4294967296*(2097151&h2)+(h1>>>0)).toString(36)+'.'+str.length.toString(36);}
 let cloudEntriesSnapshot=(()=>{
   try{
@@ -1783,13 +1795,24 @@ function attachCloudSync(){
       const keep=fbFieldIsUnsynced; // local edit not confirmed yet -> do NOT overwrite it with older cloud data
       let needMigrationPush=false;
       fbApplyingRemote=true;window.__lastSent={};
-      if(!keep('accounts') && Array.isArray(data.accounts))accounts=data.accounts;
+      const mergedFields=[];
+      const canMerge=!snap.metadata.fromCache;   // sirf SERVER ke taaza data se milao, purane cache se nahi
+      const applyArr=function(name,local,cloud){
+        if(!Array.isArray(cloud))return local;
+        if(!keep(name))return cloud;
+        if(!canMerge)return local;
+        const m=fbMergeById(cloud,local);
+        if(m!==local){mergedFields.push(name);}
+        return m;
+      };
+      accounts=applyArr('accounts',accounts,data.accounts);
       if(!keep('cfg') && data.cfg)cfg={...cfg,...data.cfg};
-      if(!keep('recycleBin') && Array.isArray(data.recycleBin))recycleBin=data.recycleBin;
-      if(!keep('paidAccounts') && Array.isArray(data.paidAccounts))paidAccounts=data.paidAccounts;
-      if(!keep('paidEntries') && Array.isArray(data.paidEntries))paidEntries=data.paidEntries;
-      if(!keep('tpRows') && Array.isArray(data.tpRows))tpRows=data.tpRows;
-      if(!keep('obRows') && Array.isArray(data.obRows))obRows=data.obRows;
+      recycleBin=applyArr('recycleBin',recycleBin,data.recycleBin);
+      paidAccounts=applyArr('paidAccounts',paidAccounts,data.paidAccounts);
+      paidEntries=applyArr('paidEntries',paidEntries,data.paidEntries);
+      tpRows=applyArr('tpRows',tpRows,data.tpRows);
+      obRows=applyArr('obRows',obRows,data.obRows);
+      if(!snap.metadata.fromCache&&!snap.metadata.hasPendingWrites&&Array.isArray(data.accounts))window.__cloudAcc=data.accounts.slice();   // aakhri CONFIRMED cloud list (safety check ke liye)
       if(!keep('summaryTopAccounts') && data.summaryTopAccounts)summaryTopAccounts=data.summaryTopAccounts;
       // ONE-TIME MIGRATION: older versions kept the whole Cashbook ledger as one big array field here.
       // SAFE: sirf tab chale jab na local cfg mein aur na CLOUD cfg mein 'migrated' flag ho. Pehle yeh sirf local flag dekhta tha,
@@ -1802,22 +1825,24 @@ function attachCloudSync(){
         cfg._entriesSubcolMigrated=true;
         needMigrationPush=true;
       }
-      if(!keep('accounts'))DB.set('cargo_accounts',accounts);
+      if(!keep('accounts')||mergedFields.indexOf('accounts')>=0)DB.set('cargo_accounts',accounts);
       if(!keep('cfg')||needMigrationPush)DB.set('cargo_cfg',cfg);
-      if(!keep('recycleBin'))DB.set('cargo_recycle',recycleBin);
-      if(!keep('paidAccounts'))DB.set('cargo_paid_accounts',paidAccounts);
-      if(!keep('paidEntries'))DB.set('cargo_paid_entries',paidEntries);
+      if(!keep('recycleBin')||mergedFields.indexOf('recycleBin')>=0)DB.set('cargo_recycle',recycleBin);
+      if(!keep('paidAccounts')||mergedFields.indexOf('paidAccounts')>=0)DB.set('cargo_paid_accounts',paidAccounts);
+      if(!keep('paidEntries')||mergedFields.indexOf('paidEntries')>=0)DB.set('cargo_paid_entries',paidEntries);
       if(!keep('summaryTopAccounts'))DB.set('summary_top_accounts',summaryTopAccounts);
-      if(!keep('tpRows'))DB.set('cargo_tp_rows',tpRows);
-      if(!keep('obRows'))DB.set('cargo_ob_rows',obRows);
+      if(!keep('tpRows')||mergedFields.indexOf('tpRows')>=0)DB.set('cargo_tp_rows',tpRows);
+      if(!keep('obRows')||mergedFields.indexOf('obRows')>=0)DB.set('cargo_ob_rows',obRows);
       fbApplyingRemote=false;
       // (pushes must happen AFTER fbApplyingRemote is reset, otherwise pushToCloud ignores them)
       if(needMigrationPush)pushToCloud({entries,cfg});
       // Changes left over from a previous session (tab was closed before the server confirmed them): upload now.
-      if(fbLeftoverKeys.length){
+      // (sirf SERVER snapshot ke baad: cache ka data purana ho sakta hai, usse milakar upload karna doosre devices ka data mita sakta hai)
+      if(fbLeftoverKeys.length&&!snap.metadata.fromCache){
         const f={};fbLeftoverKeys.forEach(k=>{f[k]=true;});fbLeftoverKeys=[];
         pushToCloud(f);
       }
+      if(mergedFields.length){const f={};mergedFields.forEach(k=>{f[k]=true;});pushToCloud(f);}
       // Purana `entries` array cloud mein pada reh jata tha (merge:true kabhi delete nahi karta) — server confirm hone par hata do.
       if(cloudMigrated && Array.isArray(data.entries) && !snap.metadata.fromCache && !snap.metadata.hasPendingWrites){
         docRef.update({entries:firebase.firestore.FieldValue.delete()}).catch(()=>{});
@@ -1982,6 +2007,20 @@ function fbSendPending(){
   if(!fbUser||!fbDb||!fbPendingFields)return;
   const names=Object.keys(fbPendingFields);
   fbPendingFields=null;
+  // SAFETY: accounts ki list achanak bohat chhoti ho jaye (jaise is device par poori list load na hui ho) to cloud par mat bhejo.
+  try{
+    const ai=names.indexOf('accounts');
+    if(ai>=0&&Array.isArray(window.__cloudAcc)&&window.__cloudAcc.length>25&&accounts.length<0.7*window.__cloudAcc.length){
+      let okShrink=false;
+      try{okShrink=confirm('⚠️ Accounts ki list '+window.__cloudAcc.length+' se sirf '+accounts.length+' reh gayi hai.\n\nAgar aap ne khud itne accounts delete nahi kiye to "Cancel" dabayein — cloud wali poori list wapas aa jayegi.\n\nOK = aisa hi save kar do   |   Cancel = wapas le aao');}catch(e){}
+      if(!okShrink){
+        accounts=window.__cloudAcc.slice();DB.set('cargo_accounts',accounts);
+        names.splice(ai,1);fbClearUnsynced(['accounts'],Date.now()+1);
+        try{refreshUIAfterCloudChange();toast('Accounts cloud se wapas aa gaye ✅','success');}catch(e){}
+        if(!names.length){if(fbIsFullySynced())setSyncBadge('connected');return;}
+      }
+    }
+  }catch(e){console.error('accounts guard',e);}
   const payload={updatedAt:new Date().toISOString()};
   try{
     window.__lastSent=window.__lastSent||{};
